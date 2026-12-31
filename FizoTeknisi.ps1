@@ -1,5 +1,5 @@
 # FizoTeknisi - Windows & Office License Checker
-# Version: 1.5
+# Version: 1.7
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -177,6 +177,7 @@ function Activate-Windows {
     Write-Host ""
     Write-Host "Meminta aktivasi ke server Microsoft..." -ForegroundColor Cyan
     & cscript.exe //nologo "$env:windir\system32\slmgr.vbs" /ato
+    Write-Log "AKTIVASI WINDOWS dijalankan (...$($key.Substring($key.Length - 5)))"
     Write-Host ""
     Write-Host "Hasil akhir:" -ForegroundColor Cyan
     & cscript.exe //nologo "$env:windir\system32\slmgr.vbs" /xpr
@@ -247,6 +248,7 @@ function Remove-OfficeKey {
     $confirm = Read-Host "Yakin menghapus key Office dengan suffix $last5? (Y/N)"
     if ($confirm -match '^(Y|YES)$') {
         & cscript.exe //nologo $path "/unpkey:$last5"
+        Write-Log "HAPUS KEY OFFICE dijalankan (...$last5)"
         & cscript.exe //nologo $path /dstatusall
     }
     Pause-Tool
@@ -260,6 +262,7 @@ function Remove-WindowsKey {
     if ($confirm -ceq "HAPUS") {
         & cscript.exe //nologo "$env:windir\system32\slmgr.vbs" /upk
         Write-Host "Perintah penghapusan key telah dijalankan."
+        Write-Log "HAPUS KEY WINDOWS dijalankan"
     } else {
         Write-Host "Dibatalkan."
     }
@@ -424,7 +427,7 @@ function Get-InstalledOffice {
             "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
     Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue |
         Where-Object {
-            $_.DisplayName -match '^Microsoft (Office (Professional|Standard|Home|Enterprise|LTSC|20\d\d)|365|Visio|Project)' -and
+            $_.DisplayName -match '^Microsoft (Office (Professional|Standard|Home|Enterprise|Ultimate|Small Business|Visio|Project|LTSC|20\d\d)|365|Visio|Project)' -and
             $_.DisplayName -notmatch 'MUI|Proof|Viewer|Update|Runtime|Component' -and
             $_.UninstallString -and $_.SystemComponent -ne 1
         } |
@@ -438,41 +441,98 @@ function Get-InstalledOffice {
         } | Sort-Object Nama -Unique
 }
 
+function Get-C2RIds {
+    $key = "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration"
+    $cfg = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+    return @("$($cfg.ProductReleaseIds)" -split ',' | Where-Object { $_ })
+}
+
+function Get-RemovableOffice {
+    # Satu baris per produk: Office, Visio, dan Project terpisah
+    $c2r = [ordered]@{}
+    $msi = @()
+    foreach ($app in @(Get-InstalledOffice)) {
+        if ($app.Tipe -eq "MSI") {
+            $msi += [pscustomobject]@{ Nama = $app.Nama; Tipe = "MSI"; Id = ""; Bahasa = @(); Perintah = $app.Perintah }
+        } elseif ($app.Perintah -match 'productstoremove=(\w+?)\.16_([a-z]{2,3}(-\w+)+?)_') {
+            $id = $Matches[1]; $lang = $Matches[2]
+            if (-not $c2r.Contains($id)) {
+                $c2r[$id] = [pscustomobject]@{ Nama = $app.Nama; Tipe = "Click-to-Run"; Id = $id; Bahasa = @(); Perintah = "" }
+            }
+            $c2r[$id].Bahasa += $lang
+        }
+    }
+    return @(@($c2r.Values) + $msi)
+}
+
+function New-RemoveXml {
+    param($Apps)
+    $items = foreach ($app in $Apps) {
+        $langs = ($app.Bahasa | Select-Object -Unique | ForEach-Object { "      <Language ID=`"$_`" />" }) -join "`n"
+        "    <Product ID=`"$($app.Id)`">`n$langs`n    </Product>"
+    }
+    return "<Configuration>`n  <Remove>`n$($items -join "`n")`n  </Remove>`n  <Display Level=`"Full`" />`n</Configuration>"
+}
+
 function Uninstall-Office {
     Show-Header
     Write-Host "[ DETEKSI & UNINSTALL OFFICE ]" -ForegroundColor Yellow
-    $list = @(Get-InstalledOffice)
+    $list = @(Get-RemovableOffice)
     if ($list.Count -eq 0) {
         Write-Host "Tidak ada Office / Visio / Project yang terdeteksi."
         Pause-Tool
         return
     }
     for ($i = 0; $i -lt $list.Count; $i++) {
-        Write-Host " [$($i + 1)] $($list[$i].Nama) | $($list[$i].Versi) | $($list[$i].Tipe)"
+        Write-Host " [$($i + 1)] $($list[$i].Nama) | $($list[$i].Tipe)"
     }
+    Write-Host " [A] Hapus semua yang Click-to-Run"
+    Write-Host " [0] Batal"
     Write-Host ""
     Write-Host "Tutup semua aplikasi Office. Backup data Outlook dan pastikan lisensi/akun pelanggan tersedia." -ForegroundColor Yellow
-    Write-Host " [A] Hapus SEMUA versi Click-to-Run (termasuk Visio/Project)"
-    Write-Host " [nomor] Hapus satu produk MSI (versi lama)"
-    Write-Host " [0] Batal"
-    $pick = Read-Host "Pilih"
+    $answer = Read-Host "Pilih nomor (boleh lebih dari satu, contoh: 1,3)"
+
+    if ($answer -eq "A") {
+        $chosen = @($list | Where-Object { $_.Tipe -ne "MSI" })
+    } else {
+        $numbers = @($answer -split '[,\s]+' | Where-Object { $_ } | Select-Object -Unique)
+        $bad = @($numbers | Where-Object { $_ -notmatch '^[1-9]\d?$' -or [int]$_ -gt $list.Count })
+        if ($numbers.Count -eq 0 -or $bad.Count -gt 0) { return }
+        $chosen = @($numbers | ForEach-Object { $list[[int]$_ - 1] })
+    }
+    if ($chosen.Count -eq 0) { return }
+
+    Write-Host ""
+    $chosen | ForEach-Object { Write-Host "Akan dihapus: $($_.Nama)" }
+    if ((Read-Host "Ketik HAPUS untuk konfirmasi") -cne "HAPUS") { return }
+
     try {
-        if ($pick -eq "A") {
-            if ((Read-Host "Ketik HAPUS untuk konfirmasi") -cne "HAPUS") { return }
-            $code = Invoke-Odt "<Configuration><Remove All=`"TRUE`" /><Display Level=`"Full`" /></Configuration>"
-            Write-Host "Selesai (kode $code). Restart PC sebelum install yang baru."
-        } elseif ($pick -match '^[1-9]\d*$' -and [int]$pick -le $list.Count) {
-            $app = $list[[int]$pick - 1]
-            if ($app.Tipe -ne "MSI") {
-                Write-Host "Produk ini Click-to-Run, gunakan pilihan A."
-            } else {
-                if ((Read-Host "Ketik HAPUS untuk menghapus $($app.Nama)") -cne "HAPUS") { return }
-                Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$($app.Perintah)`"" -Wait
-                Write-Host "Uninstaller sudah ditutup. Restart PC, lalu cek lagi lewat menu ini."
-            }
-        } else { return }
+        $apps = @($chosen | Where-Object { $_.Tipe -ne "MSI" })
+        if ($apps.Count -gt 0) {
+            $code = Invoke-Odt (New-RemoveXml $apps)
+            if ($code -ne 0) { Write-Host "ODT mengembalikan kode error $code." -ForegroundColor Red }
+        }
+        foreach ($app in ($chosen | Where-Object { $_.Tipe -eq "MSI" })) {
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$($app.Perintah)`"" -Wait
+        }
     } catch {
         Write-Host "Gagal: $($_.Exception.Message)" -ForegroundColor Red
+    }
+
+    # Cek ulang apa yang benar-benar masih terpasang
+    Write-Host ""
+    Write-Host "HASIL UNINSTALL" -ForegroundColor Cyan
+    $ids = @(Get-C2RIds)
+    $names = @(Get-InstalledOffice | ForEach-Object { $_.Nama })
+    foreach ($app in $chosen) {
+        $still = if ($app.Tipe -eq "MSI") { $names -contains $app.Nama } else { $ids -contains $app.Id }
+        if ($still) {
+            Write-Host "[BELUM TERHAPUS] $($app.Nama) - restart PC lalu cek lagi." -ForegroundColor Red
+            Write-Log "UNINSTALL BELUM TERHAPUS: $($app.Nama)"
+        } else {
+            Write-Host "[BERHASIL] $($app.Nama) sudah dihapus." -ForegroundColor Green
+            Write-Log "UNINSTALL BERHASIL: $($app.Nama)"
+        }
     }
     Pause-Tool
 }
@@ -480,7 +540,9 @@ function Uninstall-Office {
 function Set-OfficeKey {
     param([string]$Path, [string]$Key)
     $out = (& cscript.exe //nologo $Path "/inpkey:$Key" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $last5 = $Key.Substring($Key.Length - 5)
     if ($out -notmatch 'key installation successful') {
+        Write-Log "KEY OFFICE GAGAL dipasang (...$last5)"
         Write-Host ""
         if ($out -match '0xC004F069') {
             Write-Host "KEY TIDAK COCOK dengan produk Office yang terpasang." -ForegroundColor Red
@@ -495,6 +557,8 @@ function Set-OfficeKey {
     Write-Host "Key terpasang. Mencoba aktivasi..." -ForegroundColor Cyan
     $act = (& cscript.exe //nologo $Path /act 2>&1 | ForEach-Object { "$_" }) -join "`n"
     Write-Host $act
+    $hasil = if ($act -match 'activation successful') { "BERHASIL" } else { "GAGAL" }
+    Write-Log "AKTIVASI OFFICE $hasil (...$last5)"
     Write-Host "Cek status tiap produk lewat menu 2." -ForegroundColor Cyan
 }
 
@@ -511,38 +575,62 @@ function Install-Office {
     }
 
     Write-Host ""
-    Write-Host " [1] LTSC 2024 (Volume)"
-    Write-Host " [2] LTSC 2021 (Volume, dukungan Microsoft sudah berakhir)"
-    Write-Host " [3] Retail / Microsoft 365"
+    Write-Host " [1] Volume / LTSC (key MAK)"
+    Write-Host " [2] Retail (beli satuan)"
+    Write-Host " [3] Microsoft 365 (langganan)"
     Write-Host " [0] Batal"
     $gen = Read-Host "Pilih jenis lisensi"
-    # Nama, Product ID, kelompok (Office hanya boleh satu, begitu juga Visio dan Project)
+    if ($gen -notin "1", "2", "3") { return }
+
+    $year = ""
+    if ($gen -ne "3") {
+        $years = if ($gen -eq "1") { "2024", "2021", "2019" } else { "2024", "2021", "2019", "2016" }
+        Write-Host ""
+        Write-Host "Cek tahun di invoice, kartu/email pembelian, atau account.microsoft.com."
+        for ($i = 0; $i -lt $years.Count; $i++) {
+            $note = if ($years[$i] -eq "2024") { "" } else { "(dukungan Microsoft sudah berakhir)" }
+            Write-Host " [$($i + 1)] $($years[$i]) $note"
+        }
+        Write-Host " [0] Batal"
+        $pickYear = Read-Host "Pilih tahun"
+        if ($pickYear -notmatch '^[1-9]$' -or [int]$pickYear -gt $years.Count) { return }
+        $year = $years[[int]$pickYear - 1]
+    }
+
+    # Product ID versi 2016 tidak memakai angka tahun
+    $tag = if ($year -eq "2016") { "" } else { $year }
+
+    # Nama, Product ID, kelompok (maksimal satu per kelompok)
     switch ($gen) {
-        { $_ -in "1", "2" } {
-            $year = if ($gen -eq "1") { "2024" } else { "2021" }
+        "1" {
             $channel = "PerpetualVL$year"
             $menu = @(
-                @("Office LTSC Professional Plus $year", "ProPlus${year}Volume", "Office"),
-                @("Office LTSC Standard $year", "Standard${year}Volume", "Office"),
-                @("Visio LTSC Professional $year", "VisioPro${year}Volume", "Visio"),
-                @("Visio LTSC Standard $year", "VisioStd${year}Volume", "Visio"),
+                @("Office LTSC / Professional Plus $year", "ProPlus${year}Volume", "Office"),
+                @("Office LTSC / Standard $year", "Standard${year}Volume", "Office"),
+                @("Visio Professional $year", "VisioPro${year}Volume", "Visio"),
+                @("Visio Standard $year", "VisioStd${year}Volume", "Visio"),
                 @("Project Professional $year", "ProjectPro${year}Volume", "Project"),
                 @("Project Standard $year", "ProjectStd${year}Volume", "Project")
+            )
+        }
+        "2" {
+            $channel = "Current"
+            $homeId = if ($year -eq "2024") { "Home2024Retail" } else { "HomeStudent${tag}Retail" }
+            $menu = @(
+                @("Office Professional Plus $year", "ProPlus${tag}Retail", "Office"),
+                @("Office Home & Business $year", "HomeBusiness${tag}Retail", "Office"),
+                @("Office Home / Home & Student $year", $homeId, "Office"),
+                @("Visio Professional $year", "VisioPro${tag}Retail", "Visio"),
+                @("Project Professional $year", "ProjectPro${tag}Retail", "Project")
             )
         }
         "3" {
             $channel = "Current"
             $menu = @(
                 @("Microsoft 365 Apps Business", "O365BusinessRetail", "Office"),
-                @("Microsoft 365 E3/E5", "O365ProPlusRetail", "Office"),
-                @("Office Professional Plus 2024 Retail", "ProPlus2024Retail", "Office"),
-                @("Office Home 2024", "Home2024Retail", "Office"),
-                @("Office Home & Business 2024", "HomeBusiness2024Retail", "Office"),
-                @("Visio Professional 2024 Retail", "VisioPro2024Retail", "Visio"),
-                @("Project Professional 2024 Retail", "ProjectPro2024Retail", "Project")
+                @("Microsoft 365 E3/E5", "O365ProPlusRetail", "Office")
             )
         }
-        default { return }
     }
 
     Write-Host ""
@@ -572,12 +660,23 @@ function Install-Office {
     try {
         $ids = @($chosen | ForEach-Object { $_[1] })
         $code = Invoke-Odt (New-OdtXml $ids $channel $bit $language)
-        if ($code -ne 0) {
-            Write-Host "Instalasi gagal (kode $code)." -ForegroundColor Red
-        } elseif ($gen -eq "3") {
+        $now = @(Get-C2RIds)
+        Write-Host ""
+        Write-Host "HASIL INSTALL" -ForegroundColor Cyan
+        foreach ($item in $chosen) {
+            if ($now -contains $item[1]) {
+                Write-Host "[BERHASIL] $($item[0]) terpasang." -ForegroundColor Green
+                Write-Log "INSTALL BERHASIL: $($item[0]) $bit-bit $language"
+            } else {
+                Write-Host "[GAGAL] $($item[0]) belum terpasang." -ForegroundColor Red
+                Write-Log "INSTALL GAGAL: $($item[0]) (kode $code)"
+            }
+        }
+        if ($code -ne 0 -or @($ids | Where-Object { $now -notcontains $_ }).Count -gt 0) {
+            Write-Host "Instalasi tidak lengkap (kode $code)." -ForegroundColor Red
+        } elseif ($gen -ne "1") {
             Write-Host "Instalasi selesai. Aktivasi lewat akun / setup.office.com (menu 5)." -ForegroundColor Green
         } else {
-            Write-Host "Instalasi selesai." -ForegroundColor Green
             $path = @(Get-OfficeOsppPaths)[0]
             if ($path) {
                 foreach ($item in $chosen) {
@@ -593,6 +692,68 @@ function Install-Office {
         Write-Host "Gagal: $($_.Exception.Message)" -ForegroundColor Red
     }
     Pause-Tool
+}
+
+function Write-Log {
+    # Catatan tindakan. Jangan pernah menulis product key lengkap di sini.
+    param([string]$Message)
+    try {
+        $dir = Join-Path ([Environment]::GetFolderPath("Desktop")) "Laporan FizoTeknisi"
+        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | $Message" |
+            Add-Content -LiteralPath (Join-Path $dir "$($env:COMPUTERNAME)_log.txt") -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        Write-Host "Log tidak bisa ditulis: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Find-OfficeProduct {
+    param([ValidateSet("Office", "Visio", "Project")][string]$Jenis)
+    $all = @(Get-InstalledOffice)
+    # Office versi Microsoft Store tidak muncul di daftar uninstall biasa
+    $all += @(Get-AppxPackage -AllUsers -Name "Microsoft.Office.Desktop*" -ErrorAction SilentlyContinue |
+        ForEach-Object { [pscustomobject]@{ Nama = "Office (Microsoft Store): $($_.Name)"; Versi = "$($_.Version)"; Tipe = "Store"; Perintah = "" } })
+    switch ($Jenis) {
+        "Visio"   { return @($all | Where-Object { $_.Nama -match 'Visio' }) }
+        "Project" { return @($all | Where-Object { $_.Nama -match 'Project' }) }
+        default   { return @($all | Where-Object { $_.Nama -notmatch 'Visio|Project' }) }
+    }
+}
+
+function Show-ScanMenu {
+    while ($true) {
+        Show-Header
+        Write-Host "[ SCAN APLIKASI TERPASANG ]" -ForegroundColor Yellow
+        Write-Host " [1] Scan Office"
+        Write-Host " [2] Scan Visio"
+        Write-Host " [3] Scan Project"
+        Write-Host " [0] Kembali"
+        $pick = Read-Host "Pilih"
+        if ($pick -eq "0") { return }
+        $jenis = @{ "1" = "Office"; "2" = "Visio"; "3" = "Project" }[$pick]
+        if (-not $jenis) { continue }
+
+        Write-Host ""
+        Write-Host "Memindai $jenis..." -ForegroundColor Cyan
+        $found = @(Find-OfficeProduct $jenis)
+        if ($found.Count -eq 0) {
+            Write-Host "Tidak ditemukan $jenis yang terpasang." -ForegroundColor Green
+            Write-Log "SCAN $jenis : tidak ditemukan"
+            Pause-Tool
+            continue
+        }
+        Write-Host "DITEMUKAN $($found.Count) $jenis terpasang:" -ForegroundColor Yellow
+        foreach ($app in $found) {
+            Write-Host " - $($app.Nama) | versi $($app.Versi) | $($app.Tipe)"
+            Write-Log "SCAN $jenis : $($app.Nama) ($($app.Tipe))"
+        }
+        Write-Host ""
+        Write-Host "Kalau mau install generasi lain, uninstall dulu supaya tidak bentrok."
+        if (@($found | Where-Object { $_.Tipe -eq "Store" }).Count -gt 0) {
+            Write-Host "Versi Store dihapus lewat Settings > Apps."
+        }
+        if ((Read-Host "Buka menu uninstall sekarang? (Y/N)") -match '^(Y|YES)$') { Uninstall-Office }
+    }
 }
 
 if (-not (Test-Admin)) {
@@ -612,9 +773,10 @@ if (-not (Test-Admin)) {
     Write-Host " [6] Hapus product key Office"
     Write-Host " [7] Hapus product key Windows"
     Write-Host " [8] Export laporan (TXT + HTML)"
+    Write-Host " [9] Hapus file tool dari PC ini & keluar"
     Write-Host " [10] Install Office (ODT)"
     Write-Host " [11] Deteksi & uninstall Office lama"
-    Write-Host " [9] Hapus file tool dari PC ini & keluar"
+    Write-Host " [12] Scan Office / Visio / Project"
     Write-Host " [0] Keluar"
     Write-Host ""
     $choice = Read-Host "Pilih menu"
@@ -630,6 +792,7 @@ if (-not (Test-Admin)) {
         "9" { if (Remove-ToolFiles) { break menu } }
         "10" { Install-Office }
         "11" { Uninstall-Office }
+        "12" { Show-ScanMenu }
         "0" { break menu }
         default { Write-Host "Pilihan tidak valid." -ForegroundColor Red; Start-Sleep -Seconds 1 }
     }
