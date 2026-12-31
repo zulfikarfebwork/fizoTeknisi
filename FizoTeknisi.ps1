@@ -1,5 +1,5 @@
 # FizoTeknisi - Windows & Office License Checker
-# Version: 1.7
+# Version: 2.1
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -559,7 +559,40 @@ function Set-OfficeKey {
     Write-Host $act
     $hasil = if ($act -match 'activation successful') { "BERHASIL" } else { "GAGAL" }
     Write-Log "AKTIVASI OFFICE $hasil (...$last5)"
-    Write-Host "Cek status tiap produk lewat menu 2." -ForegroundColor Cyan
+    Write-Host "Cek status tiap produk lewat menu 5." -ForegroundColor Cyan
+}
+
+function Get-ConflictingIds {
+    # Produk terpasang yang beda tahun atau beda jenis (Retail/Volume) dari yang akan diinstall
+    param([string[]]$Installed, [string]$New)
+    $gen = { param($id) "$([regex]::Match($id, '2019|2021|2024').Value)-$([regex]::Match($id, 'Volume|Retail').Value)" }
+    $target = & $gen $New
+    return @($Installed | Where-Object { (& $gen $_) -ne $target })
+}
+
+function Test-M365AddOn {
+    # True jika yang diinstall hanya Visio/Project 2021/2024 di atas Microsoft 365
+    param([string[]]$Installed, [string[]]$New)
+    if (-not ($Installed -match '^O365')) { return $false }
+    if ($New | Where-Object { $_ -notmatch '^(Visio|Project)\w+(2021|2024)(Volume|Retail)$' }) { return $false }
+    $others = @($Installed | Where-Object { $_ -notmatch '^O365' })
+    return (@(Get-ConflictingIds $others $New[0]).Count -eq 0)
+}
+
+function Get-M365Setup {
+    $cfg = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Office\ClickToRun\Configuration" -ErrorAction SilentlyContinue
+    $channels = @{
+        "492350f6-3a01-4f97-b9c0-c7c6ddf67d60" = "Current"
+        "64256afe-f5d9-4f86-8936-8840a6a4f5be" = "CurrentPreview"
+        "55336b82-a18d-4dd6-b5f6-9e5095c314a6" = "MonthlyEnterprise"
+        "7ffbc6bf-bc32-4f92-8982-f9dd17fd3114" = "SemiAnnual"
+    }
+    $guid = ("$($cfg.CDNBaseUrl)" -split '/')[-1]
+    [pscustomobject]@{
+        Channel = $channels[$guid]
+        Bit     = if ($cfg.Platform -eq "x86") { "32" } else { "64" }
+        Build   = [int](("$($cfg.VersionToReport)" -split '\.')[2])
+    }
 }
 
 function Install-Office {
@@ -571,7 +604,7 @@ function Install-Office {
         Write-Host ""
         Write-Host "Sudah terpasang:" -ForegroundColor Yellow
         $old | ForEach-Object { Write-Host " - $($_.Nama) ($($_.Tipe))" }
-        Write-Host "Jika beda generasi, uninstall dulu lewat menu 11."
+        Write-Host "Jika beda generasi, uninstall dulu lewat menu 7."
     }
 
     Write-Host ""
@@ -657,8 +690,40 @@ function Install-Office {
     Write-Host "Versi  : $bit-bit, $language"
     if ((Read-Host "Lanjut install? (Y/N)") -notmatch '^(Y|YES)$') { return }
 
+    $ids = @($chosen | ForEach-Object { $_[1] })
+    $conflict = @(Get-ConflictingIds @(Get-C2RIds) $ids[0])
+    $installed = @(Get-C2RIds)
+    if ($conflict.Count -gt 0 -and (Test-M365AddOn $installed $ids)) {
+        $m365 = Get-M365Setup
+        $minBuild = if ($ids -match '2024') { 17928 } else { 14326 }
+        $problem = ""
+        if (-not $m365.Channel) { $problem = "Update channel Microsoft 365 tidak dikenali." }
+        elseif ($m365.Bit -ne $bit) { $problem = "Microsoft 365 terpasang $($m365.Bit)-bit. Pilih versi yang sama." }
+        elseif ($m365.Build -lt $minBuild) { $problem = "Update Microsoft 365 dulu (File > Account > Update Options)." }
+        if ($problem) {
+            Write-Host "INSTALL DIBATALKAN: $problem" -ForegroundColor Red
+            Write-Log "INSTALL DIBATALKAN: $problem"
+            Pause-Tool
+            return
+        }
+        Write-Host ""
+        Write-Host "PERINGATAN: menambah Visio/Project di atas Microsoft 365 (channel $($m365.Channel))." -ForegroundColor Yellow
+        Write-Host "Pastikan lisensi pelanggan memang untuk produk ini."
+        if ((Read-Host "Tetap lanjut? (Y/N)") -notmatch '^(Y|YES)$') { return }
+        $channel = $m365.Channel
+        $conflict = @()
+    }
+    if ($conflict.Count -gt 0) {
+        Write-Host ""
+        Write-Host "INSTALL DIBATALKAN: masih ada versi lain yang terpasang:" -ForegroundColor Red
+        $conflict | ForEach-Object { Write-Host " - $_" }
+        Write-Host "Uninstall dulu, restart PC, lalu install lagi."
+        Write-Log "INSTALL DIBATALKAN: bentrok dengan $($conflict -join ', ')"
+        if ((Read-Host "Buka menu uninstall sekarang? (Y/N)") -match '^(Y|YES)$') { Uninstall-Office } else { Pause-Tool }
+        return
+    }
+
     try {
-        $ids = @($chosen | ForEach-Object { $_[1] })
         $code = Invoke-Odt (New-OdtXml $ids $channel $bit $language)
         $now = @(Get-C2RIds)
         Write-Host ""
@@ -674,8 +739,12 @@ function Install-Office {
         }
         if ($code -ne 0 -or @($ids | Where-Object { $now -notcontains $_ }).Count -gt 0) {
             Write-Host "Instalasi tidak lengkap (kode $code)." -ForegroundColor Red
+            if ($code -eq 17004) {
+                Write-Host "Cek: sisa Office lama / versi Microsoft Store, restart PC, internet, dan sisa disk C:."
+                Write-Host "Log detail ada di folder: $env:TEMP"
+            }
         } elseif ($gen -ne "1") {
-            Write-Host "Instalasi selesai. Aktivasi lewat akun / setup.office.com (menu 5)." -ForegroundColor Green
+            Write-Host "Instalasi selesai. Aktivasi lewat akun / setup.office.com (menu 9)." -ForegroundColor Green
         } else {
             $path = @(Get-OfficeOsppPaths)[0]
             if ($path) {
@@ -765,34 +834,39 @@ if (-not (Test-Admin)) {
 
 :menu while ($true) {
     Show-Header
-    Write-Host " [1] Cek aktivasi Windows"
-    Write-Host " [2] Cek aktivasi Office"
-    Write-Host " [3] Aktivasi Windows (Retail / MAK)"
-    Write-Host " [4] Aktivasi Office (MAK / Volume yang kompatibel)"
-    Write-Host " [5] Panduan aktivasi Office Retail / Microsoft 365"
-    Write-Host " [6] Hapus product key Office"
-    Write-Host " [7] Hapus product key Windows"
-    Write-Host " [8] Export laporan (TXT + HTML)"
-    Write-Host " [9] Hapus file tool dari PC ini & keluar"
-    Write-Host " [10] Install Office (ODT)"
-    Write-Host " [11] Deteksi & uninstall Office lama"
-    Write-Host " [12] Scan Office / Visio / Project"
-    Write-Host " [0] Keluar"
+    Write-Host " WINDOWS" -ForegroundColor Cyan
+    Write-Host "  [1]  Cek aktivasi Windows"
+    Write-Host "  [2]  Aktivasi Windows (Retail / MAK)"
+    Write-Host "  [3]  Hapus product key Windows"
+    Write-Host ""
+    Write-Host " OFFICE / VISIO / PROJECT" -ForegroundColor Cyan
+    Write-Host "  [4]  Scan aplikasi terpasang"
+    Write-Host "  [5]  Cek aktivasi"
+    Write-Host "  [6]  Install (ODT)"
+    Write-Host "  [7]  Uninstall"
+    Write-Host "  [8]  Aktivasi key (MAK / Volume)"
+    Write-Host "  [9]  Panduan Retail / Microsoft 365"
+    Write-Host "  [10] Hapus product key"
+    Write-Host ""
+    Write-Host " LAINNYA" -ForegroundColor Cyan
+    Write-Host "  [11] Export laporan (TXT + HTML)"
+    Write-Host "  [12] Hapus file tool dari PC ini & keluar"
+    Write-Host "  [0]  Keluar"
     Write-Host ""
     $choice = Read-Host "Pilih menu"
     switch ($choice) {
         "1" { Show-WindowsStatus }
-        "2" { Show-OfficeStatus }
-        "3" { Activate-Windows }
-        "4" { Activate-Office }
-        "5" { Show-RetailHelp }
-        "6" { Remove-OfficeKey }
-        "7" { Remove-WindowsKey }
-        "8" { Export-Report }
-        "9" { if (Remove-ToolFiles) { break menu } }
-        "10" { Install-Office }
-        "11" { Uninstall-Office }
-        "12" { Show-ScanMenu }
+        "2" { Activate-Windows }
+        "3" { Remove-WindowsKey }
+        "4" { Show-ScanMenu }
+        "5" { Show-OfficeStatus }
+        "6" { Install-Office }
+        "7" { Uninstall-Office }
+        "8" { Activate-Office }
+        "9" { Show-RetailHelp }
+        "10" { Remove-OfficeKey }
+        "11" { Export-Report }
+        "12" { if (Remove-ToolFiles) { break menu } }
         "0" { break menu }
         default { Write-Host "Pilihan tidak valid." -ForegroundColor Red; Start-Sleep -Seconds 1 }
     }
