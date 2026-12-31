@@ -90,25 +90,126 @@ function Show-WindowsStatus {
     Pause-Tool
 }
 
+
 function Show-OfficeStatus {
     Show-Header
     Write-Host "[ OFFICE LICENSE STATUS ]" -ForegroundColor Yellow
+    Write-Host ""
+
     Get-OfficeInfo
     $paths = Get-OfficeOsppPaths
+
     if ($paths.Count -eq 0) {
-        Write-Host ""
-        Write-Host "OSPP.VBS tidak ditemukan pada lokasi Office umum." -ForegroundColor Yellow
-        Write-Host "Office Retail/Microsoft 365 mungkin memakai aktivasi akun Microsoft."
-        Write-Host "Buka Word > File > Account untuk melihat status aktivasi."
-    } else {
-        foreach ($path in $paths) {
-            Write-Host ""
-            Write-Host "Lokasi: $path" -ForegroundColor Cyan
-            & cscript.exe //nologo $path /dstatusall
+        Write-Host "OSPP.VBS tidak ditemukan." -ForegroundColor Yellow
+        Write-Host "Periksa aktivasi melalui Word > File > Account."
+        Pause-Tool
+        return
+    }
+
+    $raw = & cscript.exe //nologo $paths[0] /dstatusall 2>&1 |
+        Out-String
+
+    $chunks = $raw -split '(?=SKU ID:)'
+    $records = @()
+
+    foreach ($chunk in $chunks) {
+        if ($chunk -notmatch 'SKU ID:') { continue }
+
+        $name = ""
+        $desc = ""
+        $status = ""
+        $last5 = ""
+
+        if ($chunk -match '(?im)^LICENSE NAME:\s*(.+)$') {
+            $name = $Matches[1].Trim()
+        }
+        if ($chunk -match '(?im)^LICENSE DESCRIPTION:\s*(.+)$') {
+            $desc = $Matches[1].Trim()
+        }
+        if ($chunk -match '(?im)^LICENSE STATUS:\s*---(.*?)---') {
+            $status = $Matches[1].Trim().ToUpper()
+        }
+        if ($chunk -match '(?im)^Last 5 characters of installed product key:\s*(\w{5})') {
+            $last5 = $Matches[1].Trim()
+        }
+
+        if ($status) {
+            $records += [PSCustomObject]@{
+                Name = $name
+                Description = $desc
+                Status = $status
+                Last5 = $last5
+            }
         }
     }
-    Pause-Tool
+
+    $licensed = @($records | Where-Object Status -eq "LICENSED")
+    $expired = @($records | Where-Object Status -eq "NOTIFICATIONS")
+    $unlicensed = @($records | Where-Object Status -eq "UNLICENSED")
+
+    Write-Host "===================================================="
+    Write-Host "             HASIL PEMERIKSAAN OFFICE"
+    Write-Host "===================================================="
+
+    Write-Host ""
+    if ($licensed.Count -gt 0) {
+        Write-Host " STATUS LISENSI : OFFICE SUDAH AKTIF" -ForegroundColor Green
+    } else {
+        Write-Host " STATUS LISENSI : OFFICE BELUM AKTIF" -ForegroundColor Red
+    }
+
+    Write-Host ""
+    Write-Host "SKU aktif             : $($licensed.Count)" -ForegroundColor Green
+    Write-Host "Entri SKU tidak aktif : $($unlicensed.Count)" -ForegroundColor Gray
+    Write-Host "Entri grace/notification: $($expired.Count)" -ForegroundColor Yellow
+
+    if ($licensed.Count -gt 0) {
+        Write-Host ""
+        Write-Host "[ LISENSI AKTIF ]" -ForegroundColor Green
+
+        foreach ($item in $licensed) {
+            Write-Host "Produk      : $($item.Name)"
+            Write-Host "Channel     : $($item.Description)"
+            if ($item.Last5) {
+                Write-Host "Product Key : XXXXX-$($item.Last5)"
+            }
+            Write-Host "Status      : LICENSED" -ForegroundColor Green
+            Write-Host "----------------------------------------------------"
+        }
+    }
+
+    Write-Host ""
+    Write-Host "Tekan D untuk melihat detail seluruh SKU."
+    Write-Host "Tekan ENTER untuk kembali ke menu."
+
+    $choice = Read-Host "Pilihan"
+
+    if ($choice -match '^[Dd]$') {
+        Show-Header
+        Write-Host "[ DETAIL SELURUH SKU OFFICE ]" -ForegroundColor Yellow
+
+        foreach ($item in $records) {
+            $color = switch ($item.Status) {
+                "LICENSED" { "Green" }
+                "NOTIFICATIONS" { "Yellow" }
+                default { "Gray" }
+            }
+
+            Write-Host ""
+            Write-Host "Produk  : $($item.Name)"
+            Write-Host "Channel : $($item.Description)"
+            Write-Host "Status  : $($item.Status)" -ForegroundColor $color
+
+            if ($item.Last5) {
+                Write-Host "Key     : XXXXX-$($item.Last5)"
+            }
+            Write-Host "----------------------------------------------------"
+        }
+
+        Read-Host "Tekan ENTER untuk kembali" | Out-Null
+    }
 }
+
 
 function Read-ProductKey {
     param([string]$ProductName)
