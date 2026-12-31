@@ -1,5 +1,5 @@
-﻿# FizoTeknisi - Windows & Office License Checker
-# Version: 1.0
+# FizoTeknisi - Windows & Office License Checker
+# Version: 1.1
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -27,29 +27,52 @@ function Pause-Tool {
 }
 
 function Get-OfficeOsppPaths {
-    $paths = @(
-        "$env:ProgramFiles\Microsoft Office\Office16\OSPP.VBS",
-        "${env:ProgramFiles(x86)}\Microsoft Office\Office16\OSPP.VBS",
-        "$env:ProgramFiles\Microsoft Office\root\Office16\OSPP.VBS",
-        "${env:ProgramFiles(x86)}\Microsoft Office\root\Office16\OSPP.VBS"
-    ) | Where-Object { $_ -and (Test-Path $_) }
-
-    # Also search common Click-to-Run locations without scanning the whole disk.
-    $candidates = @(
-        "$env:ProgramFiles\Microsoft Office\root\Office16",
-        "${env:ProgramFiles(x86)}\Microsoft Office\root\Office16",
-        "$env:ProgramFiles\Microsoft Office\Office16",
-        "${env:ProgramFiles(x86)}\Microsoft Office\Office16"
-    )
-    foreach ($dir in $candidates) {
-        if ($dir -and (Test-Path $dir)) {
-            $candidate = Join-Path $dir "OSPP.VBS"
-            if ((Test-Path $candidate) -and ($paths -notcontains $candidate)) {
-                $paths += $candidate
+    # Office16 = 2016/2019/2021/2024/365, Office15 = 2013, Office14 = 2010
+    $roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    foreach ($ver in "Office16", "Office15", "Office14") {
+        foreach ($root in $roots) {
+            foreach ($sub in "Microsoft Office\$ver", "Microsoft Office\root\$ver") {
+                $file = Join-Path $root "$sub\OSPP.VBS"
+                if (Test-Path $file) { $file }
             }
         }
     }
-    return @($paths | Select-Object -Unique)
+}
+
+function ConvertFrom-OsppStatus {
+    param([string[]]$Lines)
+    $item = $null
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*SKU ID:') {
+            if ($item -and $item.Nama) { [pscustomobject]$item }
+            $item = [ordered]@{ Nama = ""; Status = ""; Key = "-"; Sisa = "-" }
+        }
+        if (-not $item) { continue }
+        if ($line -match '^\s*LICENSE NAME:\s*(.+)$') { $item.Nama = $Matches[1].Trim() }
+        elseif ($line -match '^\s*LICENSE STATUS:\s*-*(.+?)-*\s*$') { $item.Status = $Matches[1].Trim() }
+        elseif ($line -match 'Last 5 characters of installed product key:\s*(\w{5})') { $item.Key = $Matches[1] }
+        elseif ($line -match '^\s*REMAINING GRACE:\s*(\d+ days)') { $item.Sisa = $Matches[1] }
+    }
+    if ($item -and $item.Nama) { [pscustomobject]$item }
+}
+
+function Show-OsppSummary {
+    param([string]$Path)
+    $raw = & cscript.exe //nologo $Path /dstatus 2>&1 | ForEach-Object { "$_" }
+    $list = @(ConvertFrom-OsppStatus $raw)
+    if ($list.Count -eq 0) {
+        # Tidak ada yang bisa diringkas: tampilkan output asli apa adanya
+        $raw | ForEach-Object { Write-Host $_ }
+        return
+    }
+    foreach ($lic in $list) {
+        $color = if ($lic.Status -eq "LICENSED") { "Green" } else { "Yellow" }
+        Write-Host ""
+        Write-Host "Lisensi    : $($lic.Nama)"
+        Write-Host "Status     : $($lic.Status)" -ForegroundColor $color
+        Write-Host "5 digit key: $($lic.Key)"
+        Write-Host "Sisa grace : $($lic.Sisa)"
+    }
 }
 
 function Get-OfficeInfo {
@@ -90,126 +113,37 @@ function Show-WindowsStatus {
     Pause-Tool
 }
 
-
 function Show-OfficeStatus {
     Show-Header
     Write-Host "[ OFFICE LICENSE STATUS ]" -ForegroundColor Yellow
-    Write-Host ""
-
     Get-OfficeInfo
-    $paths = Get-OfficeOsppPaths
-
+    $paths = @(Get-OfficeOsppPaths)
     if ($paths.Count -eq 0) {
-        Write-Host "OSPP.VBS tidak ditemukan." -ForegroundColor Yellow
-        Write-Host "Periksa aktivasi melalui Word > File > Account."
-        Pause-Tool
-        return
-    }
-
-    $raw = & cscript.exe //nologo $paths[0] /dstatusall 2>&1 |
-        Out-String
-
-    $chunks = $raw -split '(?=SKU ID:)'
-    $records = @()
-
-    foreach ($chunk in $chunks) {
-        if ($chunk -notmatch 'SKU ID:') { continue }
-
-        $name = ""
-        $desc = ""
-        $status = ""
-        $last5 = ""
-
-        if ($chunk -match '(?im)^LICENSE NAME:\s*(.+)$') {
-            $name = $Matches[1].Trim()
-        }
-        if ($chunk -match '(?im)^LICENSE DESCRIPTION:\s*(.+)$') {
-            $desc = $Matches[1].Trim()
-        }
-        if ($chunk -match '(?im)^LICENSE STATUS:\s*---(.*?)---') {
-            $status = $Matches[1].Trim().ToUpper()
-        }
-        if ($chunk -match '(?im)^Last 5 characters of installed product key:\s*(\w{5})') {
-            $last5 = $Matches[1].Trim()
-        }
-
-        if ($status) {
-            $records += [PSCustomObject]@{
-                Name = $name
-                Description = $desc
-                Status = $status
-                Last5 = $last5
-            }
-        }
-    }
-
-    $licensed = @($records | Where-Object Status -eq "LICENSED")
-    $expired = @($records | Where-Object Status -eq "NOTIFICATIONS")
-    $unlicensed = @($records | Where-Object Status -eq "UNLICENSED")
-
-    Write-Host "===================================================="
-    Write-Host "             HASIL PEMERIKSAAN OFFICE"
-    Write-Host "===================================================="
-
-    Write-Host ""
-    if ($licensed.Count -gt 0) {
-        Write-Host " STATUS LISENSI : OFFICE SUDAH AKTIF" -ForegroundColor Green
-    } else {
-        Write-Host " STATUS LISENSI : OFFICE BELUM AKTIF" -ForegroundColor Red
-    }
-
-    Write-Host ""
-    Write-Host "SKU aktif             : $($licensed.Count)" -ForegroundColor Green
-    Write-Host "Entri SKU tidak aktif : $($unlicensed.Count)" -ForegroundColor Gray
-    Write-Host "Entri grace/notification: $($expired.Count)" -ForegroundColor Yellow
-
-    if ($licensed.Count -gt 0) {
         Write-Host ""
-        Write-Host "[ LISENSI AKTIF ]" -ForegroundColor Green
-
-        foreach ($item in $licensed) {
-            Write-Host "Produk      : $($item.Name)"
-            Write-Host "Channel     : $($item.Description)"
-            if ($item.Last5) {
-                Write-Host "Product Key : XXXXX-$($item.Last5)"
-            }
-            Write-Host "Status      : LICENSED" -ForegroundColor Green
-            Write-Host "----------------------------------------------------"
-        }
-    }
-
-    Write-Host ""
-    Write-Host "Tekan D untuk melihat detail seluruh SKU."
-    Write-Host "Tekan ENTER untuk kembali ke menu."
-
-    $choice = Read-Host "Pilihan"
-
-    if ($choice -match '^[Dd]$') {
-        Show-Header
-        Write-Host "[ DETAIL SELURUH SKU OFFICE ]" -ForegroundColor Yellow
-
-        foreach ($item in $records) {
-            $color = switch ($item.Status) {
-                "LICENSED" { "Green" }
-                "NOTIFICATIONS" { "Yellow" }
-                default { "Gray" }
-            }
-
+        Write-Host "OSPP.VBS tidak ditemukan pada lokasi Office umum." -ForegroundColor Yellow
+        Write-Host "Buka Word > File > Account untuk melihat status aktivasi."
+    } else {
+        # Satu OSPP sudah cukup per versi; folder ganda hanya mengulang hasil yang sama
+        $perVersion = $paths | Group-Object { Split-Path (Split-Path $_ -Parent) -Leaf }
+        foreach ($group in $perVersion) {
+            $path = $group.Group[0]
             Write-Host ""
-            Write-Host "Produk  : $($item.Name)"
-            Write-Host "Channel : $($item.Description)"
-            Write-Host "Status  : $($item.Status)" -ForegroundColor $color
+            Write-Host "Lokasi: $path" -ForegroundColor Cyan
+            Show-OsppSummary $path
 
-            if ($item.Last5) {
-                Write-Host "Key     : XXXXX-$($item.Last5)"
+            # Lisensi Microsoft 365 (akun) tidak terbaca oleh OSPP
+            $vnext = Join-Path (Split-Path $path -Parent) "vnextdiag.ps1"
+            if (Test-Path $vnext) {
+                Write-Host ""
+                Write-Host "Lisensi berbasis akun (vnextdiag):" -ForegroundColor Cyan
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vnext -action list
             }
-            Write-Host "----------------------------------------------------"
         }
-
-        Read-Host "Tekan ENTER untuk kembali" | Out-Null
+        Write-Host ""
+        Write-Host "Catatan: untuk Microsoft 365, cek juga Word > File > Account."
     }
+    Pause-Tool
 }
-
 
 function Read-ProductKey {
     param([string]$ProductName)
@@ -254,7 +188,7 @@ function Activate-Office {
     Write-Host "[ AKTIVASI OFFICE - MAK / VOLUME ]" -ForegroundColor Yellow
     Write-Host "Fitur ini hanya untuk Office volume yang mendukung OSPP.VBS."
     Write-Host "Office Retail dan Microsoft 365 umumnya harus diaktifkan melalui akun / alur resmi Microsoft."
-    $paths = Get-OfficeOsppPaths
+    $paths = @(Get-OfficeOsppPaths)
     if ($paths.Count -eq 0) {
         Write-Host ""
         Write-Host "OSPP.VBS tidak ditemukan. Aktivasi key melalui tool ini tidak tersedia."
@@ -300,7 +234,7 @@ function Show-RetailHelp {
 function Remove-OfficeKey {
     Show-Header
     Write-Host "[ HAPUS KEY OFFICE ]" -ForegroundColor Yellow
-    $paths = Get-OfficeOsppPaths
+    $paths = @(Get-OfficeOsppPaths)
     if ($paths.Count -eq 0) {
         Write-Host "OSPP.VBS tidak ditemukan."
         Pause-Tool
@@ -346,7 +280,7 @@ if (-not (Test-Admin)) {
     exit 1
 }
 
-while ($true) {
+:menu while ($true) {
     Show-Header
     Write-Host " [1] Cek aktivasi Windows"
     Write-Host " [2] Cek aktivasi Office"
@@ -366,7 +300,7 @@ while ($true) {
         "5" { Show-RetailHelp }
         "6" { Remove-OfficeKey }
         "7" { Remove-WindowsKey }
-        "0" { break }
+        "0" { break menu }
         default { Write-Host "Pilihan tidak valid." -ForegroundColor Red; Start-Sleep -Seconds 1 }
     }
 }
