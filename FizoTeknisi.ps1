@@ -1,5 +1,5 @@
 # FizoTeknisi - Windows & Office License Checker
-# Version: 1.1
+# Version: 1.3
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -273,6 +273,124 @@ function Remove-WindowsKey {
     Pause-Tool
 }
 
+function Export-Report {
+    Show-Header
+    Write-Host "[ EXPORT LAPORAN ]" -ForegroundColor Yellow
+    $pelanggan = Read-Host "Nama pelanggan (boleh kosong)"
+    $teknisi = Read-Host "Nama teknisi (boleh kosong)"
+    Write-Host "Mengumpulkan data..." -ForegroundColor Cyan
+
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $pc = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue
+
+    $info = [ordered]@{
+        "Tanggal cek"   = Get-Date -Format "yyyy-MM-dd HH:mm"
+        "Pelanggan"     = $pelanggan
+        "Teknisi"       = $teknisi
+        "Nama PC"       = $env:COMPUTERNAME
+        "Merek / Model" = "$($pc.Manufacturer) $($pc.Model)"
+        "Serial number" = $bios.SerialNumber
+        "Windows"       = "$($os.Caption) (build $($os.BuildNumber))"
+    }
+
+    $statusText = @{ 0 = "Unlicensed"; 1 = "Licensed"; 2 = "OOB Grace"; 3 = "OOT Grace"; 4 = "Non-Genuine Grace"; 5 = "Notification"; 6 = "Extended Grace" }
+    $win = @(Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" -ErrorAction SilentlyContinue)
+    if ($win.Count -eq 0) {
+        $info["Lisensi Windows"] = "Tidak terbaca / tidak ada key terpasang"
+    } else {
+        $info["Lisensi Windows"] = ($win | ForEach-Object { "$($statusText[[int]$_.LicenseStatus]) (key ...$($_.PartialProductKey), $($_.Description))" }) -join "; "
+    }
+
+    $office = @()
+    $paths = @(Get-OfficeOsppPaths)
+    if ($paths.Count -eq 0) {
+        $office += "OSPP.VBS tidak ditemukan. Cek manual di Word > File > Account."
+    } else {
+        foreach ($group in ($paths | Group-Object { Split-Path (Split-Path $_ -Parent) -Leaf })) {
+            $path = $group.Group[0]
+            $raw = & cscript.exe //nologo $path /dstatus 2>&1 | ForEach-Object { "$_" }
+            $list = @(ConvertFrom-OsppStatus $raw)
+            if ($list.Count -eq 0) { $office += "$($group.Name): tidak ada lisensi terbaca oleh OSPP." }
+            foreach ($lic in $list) {
+                $office += "$($lic.Nama) | $($lic.Status) | key: $($lic.Key) | sisa grace: $($lic.Sisa)"
+            }
+            $vnext = Join-Path (Split-Path $path -Parent) "vnextdiag.ps1"
+            if (Test-Path $vnext) {
+                $office += "Lisensi berbasis akun (vnextdiag):"
+                $office += & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vnext -action list 2>&1 | ForEach-Object { "$_" }
+            }
+        }
+    }
+
+    $text = @("LAPORAN PENGECEKAN - FizoTeknisi", "")
+    $text += $info.Keys | ForEach-Object { "{0,-16}: {1}" -f $_, $info[$_] }
+    $text += @("", "LISENSI OFFICE") + $office
+
+    $enc = { param($v) [System.Net.WebUtility]::HtmlEncode("$v") }
+    $rows = ($info.Keys | ForEach-Object { "<tr><th>$(& $enc $_)</th><td>$(& $enc $info[$_])</td></tr>" }) -join "`n"
+    $officeHtml = & $enc ($office -join "`n")
+    $html = @"
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8"><title>Laporan FizoTeknisi</title>
+<style>body{font-family:Segoe UI,Arial,sans-serif;max-width:800px;margin:24px auto;padding:0 16px}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left;vertical-align:top}
+th{width:160px;background:#f3f3f3}pre{white-space:pre-wrap;border:1px solid #ccc;padding:10px}</style></head>
+<body><h1>Laporan Pengecekan - FizoTeknisi</h1>
+<table>
+$rows
+</table>
+<h2>Lisensi Office</h2>
+<pre>$officeHtml</pre>
+</body></html>
+"@
+
+    try {
+        $dir = Join-Path ([Environment]::GetFolderPath("Desktop")) "Laporan FizoTeknisi"
+        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        $base = Join-Path $dir ("{0}_{1}" -f $env:COMPUTERNAME, (Get-Date -Format "yyyyMMdd-HHmmss"))
+        $text | Out-File -FilePath "$base.txt" -Encoding UTF8 -ErrorAction Stop
+        $html | Out-File -FilePath "$base.html" -Encoding UTF8 -ErrorAction Stop
+        Write-Host ""
+        Write-Host "Laporan tersimpan:" -ForegroundColor Green
+        Write-Host "$base.txt"
+        Write-Host "$base.html"
+    } catch {
+        Write-Host "Gagal menyimpan laporan: $($_.Exception.Message)" -ForegroundColor Red
+    }
+    Pause-Tool
+}
+
+function Remove-ToolFiles {
+    Show-Header
+    Write-Host "[ HAPUS FILE TOOL DARI PC INI ]" -ForegroundColor Yellow
+    Write-Host "File script: $PSCommandPath"
+    Write-Host "Lisensi Windows/Office tidak diubah."
+    $confirm = Read-Host "Hapus file script ini lalu keluar? (Y/N)"
+    if ($confirm -notmatch '^(Y|YES)$') { return $false }
+
+    $dir = Join-Path ([Environment]::GetFolderPath("Desktop")) "Laporan FizoTeknisi"
+    if (Test-Path -LiteralPath $dir) {
+        Write-Host "Folder laporan: $dir"
+        $also = Read-Host "Hapus juga laporan PC ini? (Y/N)"
+        if ($also -match '^(Y|YES)$') {
+            Get-ChildItem -LiteralPath $dir -File |
+                Where-Object { $_.Name -like "$($env:COMPUTERNAME)_*" -and $_.Extension -in ".txt", ".html" } |
+                Remove-Item -Force
+            if (-not (Get-ChildItem -LiteralPath $dir -Force)) { Remove-Item -LiteralPath $dir -Force }
+        }
+    }
+
+    try {
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction Stop
+        Write-Host "File script sudah dihapus." -ForegroundColor Green
+    } catch {
+        Write-Host "Gagal menghapus: $($_.Exception.Message)" -ForegroundColor Red
+    }
+    Start-Sleep -Seconds 2
+    return $true
+}
+
 if (-not (Test-Admin)) {
     Write-Host "FizoTeknisi perlu dijalankan sebagai Administrator." -ForegroundColor Red
     Write-Host "Klik kanan PowerShell/CMD > Run as administrator, lalu jalankan script ini."
@@ -289,6 +407,8 @@ if (-not (Test-Admin)) {
     Write-Host " [5] Panduan aktivasi Office Retail / Microsoft 365"
     Write-Host " [6] Hapus product key Office"
     Write-Host " [7] Hapus product key Windows"
+    Write-Host " [8] Export laporan (TXT + HTML)"
+    Write-Host " [9] Hapus file tool dari PC ini & keluar"
     Write-Host " [0] Keluar"
     Write-Host ""
     $choice = Read-Host "Pilih menu"
@@ -300,6 +420,8 @@ if (-not (Test-Admin)) {
         "5" { Show-RetailHelp }
         "6" { Remove-OfficeKey }
         "7" { Remove-WindowsKey }
+        "8" { Export-Report }
+        "9" { if (Remove-ToolFiles) { break menu } }
         "0" { break menu }
         default { Write-Host "Pilihan tidak valid." -ForegroundColor Red; Start-Sleep -Seconds 1 }
     }
