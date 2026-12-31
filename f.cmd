@@ -1,0 +1,1 @@
+@curl.exe -fL -o "%TEMP%\FizoTeknisi.ps1" https://raw.githubusercontent.com/zulfikarfebwork/fizoTeknisi/main/FizoTeknisi.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\FizoTeknisi.ps1"
