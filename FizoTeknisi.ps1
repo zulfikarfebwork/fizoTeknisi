@@ -1,5 +1,5 @@
 # FizoTeknisi - Windows & Office License Checker
-# Version: 2.2
+# Version: 2.4
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -478,23 +478,121 @@ function New-RemoveXml {
     return "<Configuration>`n  <Remove>`n$($items -join "`n")`n  </Remove>`n  <Display Level=`"Full`" />`n</Configuration>"
 }
 
+function Test-OfficeRunning {
+    $run = @(Get-Process -Name winword, excel, powerpnt, outlook, onenote, msaccess, mspub, visio, winproj -ErrorAction SilentlyContinue)
+    if ($run.Count -eq 0) { return $false }
+    Write-Host "Tutup dulu: $(($run | ForEach-Object { $_.Name } | Select-Object -Unique) -join ', ')" -ForegroundColor Red
+    return $true
+}
+
+function Reset-OfficeCache {
+    # Untuk kasus akun/lisensi lama masih tampil di File > Account
+    Write-Host ""
+    Write-Host "[ RESET CACHE AKUN & LISENSI OFFICE ]" -ForegroundColor Yellow
+    Write-Host "Profil Windows yang dibersihkan: $env:USERNAME" -ForegroundColor Yellow
+    Write-Host "Pastikan itu akun yang dipakai pelanggan. Pelanggan harus login/aktivasi ulang."
+    Write-Host "Pastikan dia tahu email dan password akunnya."
+    if (Test-OfficeRunning) { return }
+    if ((Read-Host "Ketik RESET untuk konfirmasi") -cne "RESET") { return }
+
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $failed = 0
+    $folders = "Microsoft\Office\Licenses", "Microsoft\Office\16.0\Licensing", "Microsoft\OneAuth", "Microsoft\IdentityCache"
+    foreach ($rel in $folders) {
+        $dir = Join-Path $env:LOCALAPPDATA $rel
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        try {
+            # Diganti nama, bukan dihapus, supaya bisa dikembalikan
+            Rename-Item -LiteralPath $dir -NewName "$(Split-Path $dir -Leaf).bak-$stamp" -ErrorAction Stop
+            Write-Host "[OK] $rel" -ForegroundColor Green
+        } catch {
+            $failed++
+            Write-Host "[GAGAL] $rel : $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+
+    $identity = "HKCU:\Software\Microsoft\Office\16.0\Common\Identity"
+    if (Test-Path $identity) {
+        $backup = Join-Path $env:TEMP "OfficeIdentity-$stamp.reg"
+        & reg.exe export "HKCU\Software\Microsoft\Office\16.0\Common\Identity" $backup /y | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            try {
+                Remove-Item -Path $identity -Recurse -Force -ErrorAction Stop
+                Write-Host "[OK] Data akun di registry (backup: $backup)" -ForegroundColor Green
+            } catch {
+                $failed++
+                Write-Host "[GAGAL] Registry: $($_.Exception.Message)" -ForegroundColor Red
+            }
+        } else {
+            $failed++
+            Write-Host "[GAGAL] Backup registry gagal, data akun tidak dihapus." -ForegroundColor Red
+        }
+    }
+    Write-Log "RESET CACHE OFFICE ($env:USERNAME): $failed gagal"
+    Write-Host "Selesai. Restart PC, lalu buka Word > File > Account."
+}
+
+function Invoke-OfficeScrub {
+    # Opsi terakhir: alat uninstall resmi Microsoft (Get Help command line)
+    Write-Host ""
+    Write-Host "[ BERSIHKAN TOTAL - OPSI TERAKHIR ]" -ForegroundColor Red
+    Write-Host "SEMUA Office di PC ini akan dihapus. Backup data Outlook dulu."
+    Write-Host "Siapkan lisensi pelanggan untuk install ulang."
+    if (Test-OfficeRunning) { return }
+    if ((Read-Host "Ketik BERSIHKAN untuk konfirmasi") -cne "BERSIHKAN") { return }
+
+    try {
+        $work = Join-Path $env:TEMP "FizoScrub-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+        $zip = Join-Path $work "gethelp.zip"
+        Write-Host "Mengunduh alat dari Microsoft..." -ForegroundColor Cyan
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri "https://aka.ms/SaRA_EnterpriseVersionFiles" -OutFile $zip -UseBasicParsing -ErrorAction Stop
+        Expand-Archive -LiteralPath $zip -DestinationPath $work -ErrorAction Stop
+        $exe = Get-ChildItem -Path $work -Filter "GetHelpCmd.exe" -Recurse | Select-Object -First 1
+        if (-not $exe) { throw "GetHelpCmd.exe tidak ada di file unduhan." }
+        $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+        if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "Tanda tangan digital tidak valid. Dibatalkan."
+        }
+        Write-Host "Membersihkan Office. Bisa lama, jangan tutup jendela ini..." -ForegroundColor Cyan
+        & $exe.FullName -S OfficeScrubScenario -AcceptEula -OfficeVersion All
+        $code = $LASTEXITCODE
+        $left = @(Get-InstalledOffice)
+        if ($code -eq 0 -and $left.Count -eq 0) {
+            Write-Host "[BERHASIL] Office sudah dibersihkan. Restart PC." -ForegroundColor Green
+        } else {
+            Write-Host "[BELUM BERSIH] kode $code. Restart PC lalu scan lagi." -ForegroundColor Red
+            $left | ForEach-Object { Write-Host " - $($_.Nama)" }
+        }
+        Write-Log "BERSIHKAN TOTAL: kode $code, sisa $($left.Count) produk"
+    } catch {
+        Write-Host "Gagal: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Log "BERSIHKAN TOTAL gagal dijalankan"
+    }
+}
+
 function Uninstall-Office {
     Show-Header
     Write-Host "[ DETEKSI & UNINSTALL OFFICE ]" -ForegroundColor Yellow
     $list = @(Get-RemovableOffice)
     if ($list.Count -eq 0) {
         Write-Host "Tidak ada Office / Visio / Project yang terdeteksi."
-        Pause-Tool
-        return
     }
     for ($i = 0; $i -lt $list.Count; $i++) {
         Write-Host " [$($i + 1)] $($list[$i].Nama) | $($list[$i].Tipe)"
     }
     Write-Host " [A] Hapus semua yang Click-to-Run"
+    Write-Host " [B] Bersihkan total (opsi terakhir, untuk yang nyangkut/rusak)"
+    Write-Host " [C] Reset cache akun & lisensi (akun lama masih tampil)"
     Write-Host " [0] Batal"
     Write-Host ""
     Write-Host "Tutup semua aplikasi Office. Backup data Outlook dan pastikan lisensi/akun pelanggan tersedia." -ForegroundColor Yellow
     $answer = Read-Host "Pilih nomor (boleh lebih dari satu, contoh: 1,3)"
+
+    if ($answer -eq "B") { Invoke-OfficeScrub; Pause-Tool; return }
+    if ($answer -eq "C") { Reset-OfficeCache; Pause-Tool; return }
 
     if ($answer -eq "A") {
         $chosen = @($list | Where-Object { $_.Tipe -ne "MSI" })
@@ -832,6 +930,39 @@ function Show-ScanMenu {
     }
 }
 
+function Show-PcInfo {
+    Show-Header
+    Write-Host "[ INFO PC ]" -ForegroundColor Yellow
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $pc = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $bios = Get-CimInstance Win32_BIOS -ErrorAction SilentlyContinue
+    $cpu = @(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue)[0]
+    $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'" -ErrorAction SilentlyContinue
+
+    Write-Host "Nama PC       : $env:COMPUTERNAME"
+    Write-Host "Merek / Model : $($pc.Manufacturer) $($pc.Model)"
+    Write-Host "Serial number : $($bios.SerialNumber)"
+    Write-Host "Windows       : $($os.Caption) $($os.OSArchitecture) (build $($os.BuildNumber))"
+    Write-Host "Processor     : $($cpu.Name)"
+    if ($pc.TotalPhysicalMemory) {
+        Write-Host "RAM           : $([math]::Round($pc.TotalPhysicalMemory / 1GB, 1)) GB"
+    }
+    if ($disk.Size) {
+        $free = [math]::Round($disk.FreeSpace / 1GB, 1)
+        $color = if ($free -lt 10) { "Red" } else { "Green" }
+        Write-Host "Disk $env:SystemDrive       : $free GB kosong dari $([math]::Round($disk.Size / 1GB, 1)) GB" -ForegroundColor $color
+        if ($free -lt 10) { Write-Host "Disk hampir penuh, install Office bisa gagal." -ForegroundColor Red }
+    }
+    foreach ($d in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
+        Write-Host "Drive fisik   : $($d.FriendlyName) | $($d.MediaType) | $($d.HealthStatus)"
+    }
+    if ($os.LastBootUpTime) {
+        $up = (Get-Date) - $os.LastBootUpTime
+        Write-Host "Menyala sejak : $($up.Days) hari $($up.Hours) jam"
+    }
+    Pause-Tool
+}
+
 if (-not (Test-Admin)) {
     Write-Host "FizoTeknisi perlu dijalankan sebagai Administrator." -ForegroundColor Red
     Write-Host "Klik kanan PowerShell/CMD > Run as administrator, lalu jalankan script ini."
@@ -858,6 +989,7 @@ if (-not (Test-Admin)) {
     Write-Host " LAINNYA" -ForegroundColor Cyan
     Write-Host "  [11] Export laporan (TXT + HTML)"
     Write-Host "  [12] Hapus file tool dari PC ini & keluar"
+    Write-Host "  [13] Info PC"
     Write-Host "  [0]  Keluar"
     Write-Host ""
     $choice = Read-Host "Pilih menu"
@@ -874,6 +1006,7 @@ if (-not (Test-Admin)) {
         "10" { Remove-OfficeKey }
         "11" { Export-Report }
         "12" { if (Remove-ToolFiles) { break menu } }
+        "13" { Show-PcInfo }
         "0" { break menu }
         default { Write-Host "Pilihan tidak valid." -ForegroundColor Red; Start-Sleep -Seconds 1 }
     }
