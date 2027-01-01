@@ -1,5 +1,5 @@
 # FizoTeknisi - Windows & Office License Checker
-# Version: 2.1
+# Version: 2.2
 # Uses Microsoft-supported Windows licensing commands and Office ospp.vbs where supported.
 # Run from an elevated PowerShell or CMD session.
 
@@ -389,7 +389,11 @@ function Remove-ToolFiles {
 
 function New-OdtXml {
     param([string[]]$ProductIds, [string]$Channel, [string]$Bit, [string]$Language)
-    $items = ($ProductIds | ForEach-Object { "    <Product ID=`"$_`">`n      <Language ID=`"$Language`" />`n    </Product>" }) -join "`n"
+    # Visio/Project selalu English: paket id-id pernah gagal (error 30053-44)
+    $items = ($ProductIds | ForEach-Object {
+        $lang = if ($_ -match '^(Visio|Project)') { "en-us" } else { $Language }
+        "    <Product ID=`"$_`">`n      <Language ID=`"$lang`" />`n    </Product>"
+    }) -join "`n"
     return @"
 <Configuration>
   <Add OfficeClientEdition="$Bit" Channel="$Channel">
@@ -688,6 +692,9 @@ function Install-Office {
     Write-Host ""
     $chosen | ForEach-Object { Write-Host "Produk : $($_[0])" }
     Write-Host "Versi  : $bit-bit, $language"
+    if ($language -ne "en-us" -and ($chosen | Where-Object { $_[2] -ne "Office" })) {
+        Write-Host "Catatan: Visio/Project dipasang dalam English agar tidak gagal." -ForegroundColor Yellow
+    }
     if ((Read-Host "Lanjut install? (Y/N)") -notmatch '^(Y|YES)$') { return }
 
     $ids = @($chosen | ForEach-Object { $_[1] })
